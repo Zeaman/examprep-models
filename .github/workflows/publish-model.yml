@@ -1,0 +1,59 @@
+# Joins the parts of a model file, checks them and publishes the whole file.
+# The parts wait in the draft release "parts-<version>", named part-00.<time>
+# and so on: a slow line can send them one by one.
+name: Publish a model
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: Name of the release and of the file, such as explainitnet-2.0
+        required: true
+      title:
+        description: Title of the release
+        required: true
+      bytes:
+        description: Size of the whole file
+        required: true
+      md5:
+        description: MD5 of the whole file
+        required: true
+
+permissions:
+  contents: write
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    env:
+      GH_TOKEN: ${{ github.token }}
+      REPO: ${{ github.repository }}
+      VERSION: ${{ inputs.version }}
+      TITLE: ${{ inputs.title }}
+      BYTES: ${{ inputs.bytes }}
+      MD5: ${{ inputs.md5 }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Fetch the parts
+        run: |
+          release=$(gh api "repos/$REPO/releases?per_page=50" --jq ".[] | select(.tag_name == \"parts-$VERSION\") | .id" | head -n 1)
+          test -n "$release"
+          mkdir parts
+          gh api --paginate "repos/$REPO/releases/$release/assets?per_page=100" \
+            --jq '.[] | select(.state == "uploaded") | [.id, .name, .size] | @tsv' | sort -k2,2 > list.tsv
+          cat list.tsv
+          while read -r id name size; do
+            part="parts/${name%%.*}"
+            gh api -H "Accept: application/octet-stream" "repos/$REPO/releases/assets/$id" > new
+            if [ "$(stat -c %s new)" = "$size" ]; then mv new "$part"; fi
+          done < list.tsv
+      - name: Join and check
+        run: |
+          cat parts/part-* > "$VERSION.gguf"
+          test "$(stat -c %s "$VERSION.gguf")" = "$BYTES"
+          echo "$MD5  $VERSION.gguf" | md5sum --check
+      - name: Publish
+        run: |
+          gh release create "$VERSION" "$VERSION.gguf" LICENSE --repo "$REPO" --title "$TITLE" \
+            --notes "The app downloads this file by itself. See the read-me for the licence and the changes."
